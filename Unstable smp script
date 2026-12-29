@@ -33,13 +33,17 @@ local KEY_URLS = {}
 local KEY_FILE = "UnstableSMP_Key.txt"
 
 -- First matching keyword decides tool priority (strongest swords first).
+-- Unstable SMP FFA uses Minecraft-style item names (Fire Sword, Manespear, etc.).
 local SWORD_KEYWORDS = {
-    "unstable", "netherite", "diamond", "emerald", "iron", "gold", "stone", "wood",
+    "unstable", "netherite", "diamond", "emerald", "iron", "gold sword",
+    "golden sword", "stone", "wood",
     "sword", "longsword", "blade", "katana", "saber", "rapier", "scythe", "trident",
-    "halberd", "cleaver", "axe", "dagger", "knife", "spear",
+    "halberd", "cleaver", "battleaxe", "waraxe", "axe", "dagger", "knife", "spear",
+    "manespear", "glaive", "cutlass", "fire sword",
 }
 
 local FOOD_KEYWORDS = {
+    "golden apple", "gapple", "enchanted apple",
     "cooked", "steak", "beef", "pork", "chicken", "mutton", "fish", "bread",
     "apple", "carrot", "potato", "beetroot", "melon", "berry", "stew", "soup",
     "pie", "food", "meat", "burger", "sandwich", "corn", "mushroom", "pumpkin",
@@ -52,22 +56,31 @@ local BLOCK_KEYWORDS = {
 }
 
 -- Maces are auto-equipped by Auto Mace and can jump-slam in Auto Fight.
+-- Gambit and Crucible are Wemmbu's named maces in Unstable SMP FFA.
 local MACE_KEYWORDS = {
-    "mace", "maul", "warhammer", "hammer",
+    "mace", "gambit", "crucible", "maul", "warhammer", "hammer", "club",
 }
 
--- Healing / defensive items used by Auto Use Items.
+-- Healing / defensive items used by Auto Use Items (potions, not food).
 -- Listed strongest / most clutch first.
 local HEAL_ITEM_KEYWORDS = {
-    "totem", "gapple", "golden apple", "enchanted apple", "instant health",
-    "health potion", "healing", "regen", "medkit", "bandage",
-    "health", "absorption", "potion",
+    "instant health", "health potion", "healing", "regeneration", "regen",
+    "medkit", "bandage", "absorption", "health", "potion",
 }
 
 -- Buff / utility items used by Auto Use Items when an enemy is nearby.
 local BUFF_ITEM_KEYWORDS = {
     "strength", "speed", "swiftness", "fire res", "invisibility",
     "turtle", "haste", "jump boost", "power", "luck", "night vision",
+}
+
+-- Things that are definitely not a melee weapon, so the "unknown weapon"
+-- fallback never tries to swing a wind charge, cobweb, pearl or totem.
+local UTILITY_KEYWORDS = {
+    "wind charge", "wind", "pearl", "cobweb", "web", "elytra", "rocket",
+    "firework", "shot", "disc", "water", "bucket", "rail", "totem", "arrow",
+    "igniter", "cart", "tnt", "nuke", "stab", "bow", "crossbow", "fishing",
+    "compass", "map", "shears", "flint", "hoe", "shovel",
 }
 
 -- ============================================================================
@@ -583,6 +596,7 @@ do
         local isBlocking = false
         local blockPressAt = 0
         local rightClickHeld = false
+        local rightClickHotbar = false
         local breakUntil = 0
         local nextBreakAt = 0
         local strafeSide = 1
@@ -638,15 +652,920 @@ do
             return character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
         end
 
-        local function getEquippedTool()
-            local character = getCharacter()
-            if not character then
-                return nil
-            end
-            return character:FindFirstChildOfClass("Tool")
+        -- ====================================================================
+        -- Custom hotbar support (Unstable SMP FFA uses a Minecraft-style
+        -- hotbar in PlayerGui, not Roblox Tool objects). This finds the nine
+        -- slots, reads each item's name popup, selects slots and presses the
+        -- game's Attack/Use controls. Roblox Tools still work when present.
+        -- ====================================================================
+        local hotbar = {
+            slots = nil,
+            slotsRetryAt = 0,
+            names = {},
+            items = {},
+            icons = {},
+            scanned = false,
+            scannedAt = -math.huge,
+            scanning = false,
+            scanToken = 0,
+            currentSlot = nil,
+            lastSelectAt = -math.huge,
+            lastKickAt = -math.huge,
+            lastKitCheck = -math.huge,
+            lastError = nil,
+            itemLabel = nil,
+            controls = {},
+            controlsAt = {},
+            lastDispatch = "none",
+            useHeld = false,
+            useSeq = 0,
+            consumingUntil = 0,
+            touchSeq = 7300,
+            holdTouchId = nil,
+            holdTouchHeld = false,
+            dummySignal = { Connect = function() return { Disconnect = function() end } end },
+        }
+        pcall(function()
+            hotbar.vim = game:GetService("VirtualInputManager")
+        end)
+        pcall(function()
+            hotbar.gui = game:GetService("GuiService")
+        end)
+
+        local SLOT_KEYS = {
+            Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three,
+            Enum.KeyCode.Four, Enum.KeyCode.Five, Enum.KeyCode.Six,
+            Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine,
+        }
+
+        function hotbar.trim(value)
+            return string.match(tostring(value or ""), "^%s*(.-)%s*$") or ""
         end
 
-        local function getTools()
+        function hotbar.isShown(object)
+            if object == nil then
+                return false
+            end
+            local ok = pcall(function()
+                while object and object:IsA("GuiObject") do
+                    if object.Visible == false then
+                        error("hidden")
+                    end
+                    object = object.Parent
+                end
+                if object and object:IsA("LayerCollector") and object.Enabled == false then
+                    error("disabled")
+                end
+            end)
+            return ok
+        end
+
+        function hotbar.getSlots()
+            local cached = hotbar.slots
+            if cached and cached[1] and cached[1].Parent ~= nil then
+                return cached
+            end
+            hotbar.slots = nil
+            local now = os.clock()
+            if now < (hotbar.slotsRetryAt or 0) then
+                return nil
+            end
+            hotbar.slotsRetryAt = now + 3
+            local playerGui = player:FindFirstChildOfClass("PlayerGui")
+                or player:FindFirstChild("PlayerGui")
+            if not playerGui then
+                return nil
+            end
+            local okDesc, descendants = pcall(function()
+                return playerGui:GetDescendants()
+            end)
+            if not okDesc or not descendants then
+                return nil
+            end
+
+            -- The hotbar is the lowest on-screen row of exactly nine equal squares.
+            local best, bestY = nil, -math.huge
+            for _, container in ipairs(descendants) do
+                local isContainer = false
+                pcall(function()
+                    isContainer = container:IsA("GuiObject") or container:IsA("LayerCollector")
+                end)
+                if isContainer then
+                    local okChildren, children = pcall(function()
+                        return container:GetChildren()
+                    end)
+                    if okChildren and children then
+                        local rows = {}
+                        for _, child in ipairs(children) do
+                            local isGui = false
+                            pcall(function()
+                                isGui = child:IsA("GuiObject")
+                            end)
+                            if isGui then
+                                local size = child.AbsoluteSize
+                                local pos = child.AbsolutePosition
+                                if size and pos and size.X >= 20
+                                    and math.abs(size.X - size.Y) <= 4 then
+                                    local key = string.format("%d:%d",
+                                        math.floor(size.X + 0.5),
+                                        math.floor(pos.Y + 0.5))
+                                    rows[key] = rows[key] or {}
+                                    table.insert(rows[key], child)
+                                end
+                            end
+                        end
+                        for _, row in pairs(rows) do
+                            if #row == 9 and hotbar.isShown(row[1]) then
+                                local y = row[1].AbsolutePosition.Y
+                                if y > bestY then
+                                    best, bestY = row, y
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if not best then
+                return nil
+            end
+            table.sort(best, function(a, b)
+                return a.AbsolutePosition.X < b.AbsolutePosition.X
+            end)
+            hotbar.slots = best
+            hotbar.slotsRetryAt = 0
+            return best
+        end
+
+        function hotbar.getSlotControl(slot)
+            local frame = hotbar.slots and hotbar.slots[slot]
+            if not frame then
+                return nil
+            end
+            local isButton = false
+            pcall(function()
+                isButton = frame:IsA("GuiButton")
+            end)
+            if isButton then
+                return frame
+            end
+            local ok, button = pcall(function()
+                return frame:FindFirstChildWhichIsA("GuiButton", true)
+            end)
+            if ok and button then
+                return button
+            end
+            return frame
+        end
+
+        function hotbar.center(control)
+            local point = hotbar.viewportCenter()
+            if control then
+                local ok = pcall(function()
+                    local pos, size = control.AbsolutePosition, control.AbsoluteSize
+                    if pos and size then
+                        point = Vector2.new(pos.X + size.X / 2, pos.Y + size.Y / 2)
+                        local gui = control:FindFirstAncestorWhichIsA("ScreenGui")
+                        if gui and not gui.IgnoreGuiInset and hotbar.gui then
+                            point = point + hotbar.gui:GetGuiInset()
+                        end
+                    end
+                end)
+                if not ok then
+                    point = hotbar.viewportCenter()
+                end
+            end
+            return point
+        end
+
+        function hotbar.viewportCenter()
+            local camera = workspace.CurrentCamera
+            local viewport = camera and camera.ViewportSize
+            return Vector2.new(viewport and viewport.X / 2 or 400,
+                viewport and viewport.Y / 2 or 300)
+        end
+
+        function hotbar.signal(object, name)
+            local ok, sig = pcall(function()
+                return object[name]
+            end)
+            if ok then
+                return sig
+            end
+            return nil
+        end
+
+        function hotbar.fireSignal(sig, ...)
+            if sig == nil then
+                return false
+            end
+            local fired = false
+            if getconnections then
+                local ok, connections = pcall(getconnections, sig)
+                if ok and type(connections) == "table" then
+                    for _, connection in ipairs(connections) do
+                        if connection.Fire then
+                            if pcall(connection.Fire, connection, ...) then
+                                fired = true
+                            end
+                        elseif connection.Function then
+                            if pcall(connection.Function, ...) then
+                                fired = true
+                            end
+                        end
+                    end
+                    if fired then
+                        return true
+                    end
+                end
+            end
+            if firesignal then
+                if pcall(firesignal, sig, ...) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        function hotbar.hasHandlers(control)
+            if not control then
+                return false
+            end
+            local names = { "InputBegan", "InputEnded", "MouseButton1Down",
+                "MouseButton1Up", "MouseButton1Click", "Activated" }
+            for _, name in ipairs(names) do
+                local sig = hotbar.signal(control, name)
+                if sig ~= nil then
+                    if getconnections then
+                        local ok, connections = pcall(getconnections, sig)
+                        if ok and type(connections) == "table" and #connections > 0 then
+                            return true
+                        end
+                    elseif firesignal then
+                        return true
+                    end
+                end
+            end
+            return false
+        end
+
+        function hotbar.fireControl(control, down)
+            if not control then
+                return false
+            end
+            local center = hotbar.center(control)
+            local fake = {
+                UserInputType = Enum.UserInputType.MouseButton1,
+                UserInputState = down and Enum.UserInputState.Begin or Enum.UserInputState.End,
+                KeyCode = Enum.KeyCode.Unknown,
+                Position = Vector3.new(center.X, center.Y, 0),
+                Delta = Vector3.zero,
+                Changed = hotbar.dummySignal,
+                GetPropertyChangedSignal = function()
+                    return hotbar.dummySignal
+                end,
+            }
+            local isButton = false
+            pcall(function()
+                isButton = control:IsA("GuiButton")
+            end)
+            local fired = false
+            if down then
+                if hotbar.fireSignal(hotbar.signal(control, "InputBegan"), fake) then
+                    fired = true
+                end
+                if isButton and hotbar.fireSignal(hotbar.signal(control, "MouseButton1Down"),
+                    center.X, center.Y) then
+                    fired = true
+                end
+            else
+                if hotbar.fireSignal(hotbar.signal(control, "InputEnded"), fake) then
+                    fired = true
+                end
+                if isButton then
+                    if hotbar.fireSignal(hotbar.signal(control, "MouseButton1Up"),
+                        center.X, center.Y) then
+                        fired = true
+                    end
+                    if hotbar.fireSignal(hotbar.signal(control, "MouseButton1Click")) then
+                        fired = true
+                    end
+                    if hotbar.fireSignal(hotbar.signal(control, "Activated"), fake, 1) then
+                        fired = true
+                    end
+                end
+            end
+            return fired
+        end
+
+        function hotbar.sendTouch(control, down, touchId)
+            if not hotbar.vim then
+                return false
+            end
+            local point = hotbar.center(control)
+            return (pcall(hotbar.vim.SendTouchEvent, hotbar.vim, touchId,
+                down and 0 or 2, point.X, point.Y))
+        end
+
+        function hotbar.select(slot, force)
+            slot = math.clamp(math.floor(tonumber(slot) or 1), 1, 9)
+            local now = os.clock()
+            if not force and hotbar.currentSlot == slot
+                and now - hotbar.lastSelectAt < 1 then
+                return true
+            end
+            if not hotbar.getSlots() then
+                return false
+            end
+            hotbar.currentSlot = slot
+            hotbar.lastSelectAt = now
+            local control = hotbar.getSlotControl(slot)
+            if control and hotbar.hasHandlers(control) then
+                hotbar.fireControl(control, true)
+                task.delay(0.05, function()
+                    hotbar.fireControl(control, false)
+                end)
+                hotbar.lastDispatch = "slot " .. tostring(slot) .. " signals"
+                return true
+            end
+            if UserInputService.TouchEnabled and control and hotbar.vim then
+                hotbar.touchSeq = hotbar.touchSeq + 1
+                local id = 7300 + (hotbar.touchSeq % 200)
+                local ok = hotbar.sendTouch(control, true, id)
+                task.delay(0.05, function()
+                    hotbar.sendTouch(control, false, id)
+                end)
+                if ok then
+                    hotbar.lastDispatch = "slot " .. tostring(slot) .. " touch"
+                    return true
+                end
+            end
+            if hotbar.vim then
+                local key = SLOT_KEYS[slot]
+                local ok = pcall(hotbar.vim.SendKeyEvent, hotbar.vim, true, key, false, game)
+                pcall(hotbar.vim.SendKeyEvent, hotbar.vim, false, key, false, game)
+                if ok then
+                    hotbar.lastDispatch = "slot " .. tostring(slot) .. " VIM key"
+                    return true
+                end
+            end
+            if keypress then
+                pcall(keypress, 0x30 + slot)
+                if keyrelease then
+                    pcall(keyrelease, 0x30 + slot)
+                end
+                hotbar.lastDispatch = "slot " .. tostring(slot) .. " keypress"
+                return true
+            end
+            return control ~= nil
+        end
+
+        function hotbar.getText(object)
+            if not object then
+                return ""
+            end
+            local ok, text = pcall(function()
+                if object.ContentText ~= nil then
+                    return object.ContentText
+                end
+                return object.Text or ""
+            end)
+            return ok and tostring(text or "") or ""
+        end
+
+        function hotbar.snapshotLabels()
+            local labels = {}
+            local playerGui = player:FindFirstChildOfClass("PlayerGui")
+                or player:FindFirstChild("PlayerGui")
+            if not playerGui then
+                return labels
+            end
+            local ok, descendants = pcall(function()
+                return playerGui:GetDescendants()
+            end)
+            if not ok or not descendants then
+                return labels
+            end
+            for _, object in ipairs(descendants) do
+                local isLabel = false
+                pcall(function()
+                    isLabel = object:IsA("TextLabel")
+                end)
+                if isLabel and object.Visible ~= false and hotbar.isShown(object) then
+                    labels[object] = hotbar.getText(object)
+                end
+            end
+            return labels
+        end
+
+        function hotbar.isNameLabel(label, text)
+            if text == "" or tonumber(text) or #text > 40 then
+                return false
+            end
+            local lower = string.lower(text)
+            local uiWords = {
+                attack = true, use = true, jump = true, sneak = true, sprint = true,
+                zoom = true, swap = true, f5 = true, chat = true, emote = true,
+                inventory = true, drop = true, offhand = true,
+            }
+            if uiWords[lower] then
+                return false
+            end
+            if not hotbar.isShown(label) then
+                return false
+            end
+            local camera = workspace.CurrentCamera
+            local viewport = camera and camera.ViewportSize or { X = 800, Y = 600 }
+            local ok, center = pcall(function()
+                return label.AbsolutePosition + label.AbsoluteSize / 2
+            end)
+            if not ok or not center then
+                return false
+            end
+            return math.abs(center.X - viewport.X / 2) < viewport.X * 0.3
+                and center.Y > viewport.Y * 0.3
+        end
+
+        function hotbar.pickChangedLabel(before, after)
+            local camera = workspace.CurrentCamera
+            local viewport = camera and camera.ViewportSize or { X = 800, Y = 600 }
+            local best, bestScore = nil, math.huge
+            for label, text in pairs(after) do
+                if before[label] ~= text and hotbar.isNameLabel(label, text) then
+                    local ok, centerX = pcall(function()
+                        return label.AbsolutePosition.X + label.AbsoluteSize.X / 2
+                    end)
+                    if ok and centerX then
+                        local score = math.abs(centerX - viewport.X / 2)
+                        if score < bestScore then
+                            best, bestScore = label, score
+                        end
+                    end
+                end
+            end
+            return best
+        end
+
+        function hotbar.getSlotIcon(slot)
+            local slots = hotbar.slots
+            local frame = slots and slots[slot]
+            if not frame then
+                return ""
+            end
+            local images = {}
+            local function add(object)
+                local isImage = false
+                pcall(function()
+                    isImage = object:IsA("ImageLabel") or object:IsA("ImageButton")
+                end)
+                if isImage and object.Visible ~= false then
+                    local ok, image = pcall(function()
+                        return object.Image
+                    end)
+                    if ok and type(image) == "string" and image ~= "" then
+                        table.insert(images, image)
+                    end
+                end
+            end
+            add(frame)
+            local ok, descendants = pcall(function()
+                return frame:GetDescendants()
+            end)
+            if ok and descendants then
+                for _, object in ipairs(descendants) do
+                    add(object)
+                end
+            end
+            return table.concat(images, "|")
+        end
+
+        function hotbar.itemFor(slot)
+            local name = hotbar.names[slot]
+            if not name or name == "" then
+                return nil
+            end
+            local item = hotbar.items[slot]
+            if not item or item.Name ~= name then
+                item = { Name = name, Slot = slot, __hotbar = true }
+                hotbar.items[slot] = item
+            end
+            return item
+        end
+
+        function hotbar.getItems()
+            local items = {}
+            for slot = 1, 9 do
+                local item = hotbar.itemFor(slot)
+                if item then
+                    table.insert(items, item)
+                end
+            end
+            return items
+        end
+
+        function hotbar.namedCount()
+            local count = 0
+            for slot = 1, 9 do
+                if (hotbar.names[slot] or "") ~= "" then
+                    count += 1
+                end
+            end
+            return count
+        end
+
+        function hotbar.hasRobloxTools()
+            local backpack = player:FindFirstChild("Backpack")
+            local containers = { getCharacter(), backpack }
+            for _, container in ipairs(containers) do
+                if container then
+                    local ok, children = pcall(function()
+                        return container:GetChildren()
+                    end)
+                    if ok and children then
+                        for _, item in ipairs(children) do
+                            if item:IsA("Tool") then
+                                return true
+                            end
+                        end
+                    end
+                end
+            end
+            return false
+        end
+
+        function hotbar.isActive()
+            return hotbar.getSlots() ~= nil and not hotbar.hasRobloxTools()
+        end
+
+        function hotbar.startScan(silent)
+            local slots = hotbar.getSlots()
+            if not slots then
+                if not silent then
+                    notify("Hotbar", "Hotbar UI not found yet. Join FFA so your kit loads, then press Rescan Hotbar.", 4)
+                end
+                return false
+            end
+            if hotbar.scanning then
+                return false
+            end
+            hotbar.scanning = true
+            hotbar.scanToken = hotbar.scanToken + 1
+            local token = hotbar.scanToken
+            task.spawn(function()
+                local ok, err = pcall(function()
+                    -- Start on slot 9 so selecting slot 1 also changes the popup.
+                    hotbar.select(9, true)
+                    task.wait(0.2)
+                    if hotbar.scanToken ~= token then
+                        return
+                    end
+                    local names = {}
+                    local previousIcon = nil
+                    for index = 1, 9 do
+                        local before = hotbar.snapshotLabels()
+                        hotbar.select(index, true)
+                        task.wait(0.2)
+                        if hotbar.scanToken ~= token then
+                            return
+                        end
+                        local icon = hotbar.getSlotIcon(index)
+                        local label = hotbar.pickChangedLabel(before, hotbar.snapshotLabels())
+                        if label then
+                            hotbar.itemLabel = label
+                            names[index] = hotbar.trim(hotbar.getText(label))
+                        elseif icon ~= "" and icon == previousIcon then
+                            names[index] = names[index - 1] or ""
+                        else
+                            names[index] = ""
+                        end
+                        previousIcon = icon
+                    end
+                    if hotbar.scanToken ~= token then
+                        return
+                    end
+                    hotbar.names = names
+                    hotbar.items = {}
+                    hotbar.scanned = true
+                    hotbar.scannedAt = os.clock()
+                    hotbar.lastKitCheck = os.clock()
+
+                    local first = 1
+                    for index = 1, 9 do
+                        if (names[index] or "") ~= "" then
+                            first = index
+                            break
+                        end
+                    end
+                    hotbar.select(first, true)
+                    task.wait(0.06)
+                    if hotbar.scanToken ~= token then
+                        return
+                    end
+                    local icons = {}
+                    for index = 1, 9 do
+                        icons[index] = hotbar.getSlotIcon(index)
+                    end
+                    hotbar.icons = icons
+                end)
+                if hotbar.scanToken ~= token then
+                    return
+                end
+                hotbar.scanning = false
+                hotbar.lastError = (not ok) and tostring(err) or nil
+                if not silent then
+                    if not ok then
+                        notify("Hotbar", "Hotbar scan error: " .. tostring(err), 5)
+                    else
+                        notify("Hotbar", string.format(
+                            "Found %d hotbar items. Automation will use the hotbar instead of Roblox Tools.",
+                            hotbar.namedCount()), 5)
+                    end
+                end
+            end)
+            return true
+        end
+
+        function hotbar.cancelScan()
+            hotbar.scanToken = hotbar.scanToken + 1
+            hotbar.scanning = false
+        end
+
+        function hotbar.hasKitChanged()
+            local slots = hotbar.slots
+            local icons = hotbar.icons
+            if not (slots and icons and icons[1] ~= nil) then
+                return false
+            end
+            local changed = 0
+            for index = 1, 9 do
+                if slots[index] and slots[index].Parent ~= nil
+                    and hotbar.getSlotIcon(index) ~= icons[index] then
+                    changed += 1
+                end
+            end
+            return changed >= 3
+        end
+
+        function hotbar.getControl(name)
+            local cached = hotbar.controls[name]
+            if cached and cached.Parent ~= nil and hotbar.isShown(cached) then
+                return cached
+            end
+            local now = os.clock()
+            if now - (hotbar.controlsAt[name] or -math.huge) < 2 then
+                return nil
+            end
+            hotbar.controlsAt[name] = now
+            local playerGui = player:FindFirstChildOfClass("PlayerGui")
+                or player:FindFirstChild("PlayerGui")
+            if not playerGui then
+                return nil
+            end
+            local okDesc, descendants = pcall(function()
+                return playerGui:GetDescendants()
+            end)
+            if not okDesc or not descendants then
+                return nil
+            end
+            local wanted = string.lower(name)
+            local best, bestScore = nil, 0
+            for _, object in ipairs(descendants) do
+                local isText = false
+                pcall(function()
+                    isText = object:IsA("TextButton") or object:IsA("TextLabel")
+                end)
+                if isText and string.lower(hotbar.trim(hotbar.getText(object))) == wanted then
+                    local control = object
+                    local isButton = false
+                    pcall(function()
+                        isButton = object:IsA("GuiButton")
+                    end)
+                    if not isButton then
+                        local okAnc, ancestor = pcall(function()
+                            return object:FindFirstAncestorWhichIsA("GuiButton")
+                        end)
+                        if okAnc and ancestor then
+                            control = ancestor
+                        elseif object.Parent then
+                            local parentOk, parentIsGui = pcall(function()
+                                return object.Parent:IsA("GuiObject")
+                            end)
+                            if parentOk and parentIsGui then
+                                control = object.Parent
+                            end
+                        end
+                    end
+                    local shown = hotbar.isShown(control)
+                    local controlIsButton = false
+                    pcall(function()
+                        controlIsButton = control:IsA("GuiButton")
+                    end)
+                    local score = (shown and 2 or 0) + (controlIsButton and 1 or 0)
+                    if shown and score > bestScore then
+                        best, bestScore = control, score
+                    end
+                    if bestScore == 3 then
+                        break
+                    end
+                end
+            end
+            hotbar.controls[name] = best
+            return best
+        end
+
+        function hotbar.tapAction(name, mouseButton)
+            local control = hotbar.getControl(name)
+            if control and hotbar.hasHandlers(control) then
+                hotbar.fireControl(control, true)
+                task.delay(0.06, function()
+                    hotbar.fireControl(control, false)
+                end)
+                hotbar.lastDispatch = name .. " button signals"
+                return true
+            end
+            if control and UserInputService.TouchEnabled and hotbar.vim then
+                hotbar.touchSeq = hotbar.touchSeq + 1
+                local id = 7400 + (hotbar.touchSeq % 500)
+                if hotbar.sendTouch(control, true, id) then
+                    task.delay(0.06, function()
+                        hotbar.sendTouch(control, false, id)
+                    end)
+                    hotbar.lastDispatch = name .. " touch button"
+                    return true
+                end
+            end
+            local point = control and hotbar.center(control) or hotbar.viewportCenter()
+            if hotbar.vim then
+                if pcall(hotbar.vim.SendMouseButtonEvent, hotbar.vim, point.X, point.Y,
+                    mouseButton, true, game, 0) then
+                    task.delay(0.06, function()
+                        pcall(hotbar.vim.SendMouseButtonEvent, hotbar.vim, point.X, point.Y,
+                            mouseButton, false, game, 0)
+                    end)
+                    hotbar.lastDispatch = name .. " virtual mouse"
+                    return true
+                end
+            end
+            local press = (mouseButton == 0 and mouse1press) or (mouseButton == 1 and mouse2press)
+            local release = (mouseButton == 0 and mouse1release) or (mouseButton == 1 and mouse2release)
+            if press then
+                pcall(press)
+                task.delay(0.06, function()
+                    if release then
+                        pcall(release)
+                    elseif mouse1click and mouseButton == 0 then
+                        pcall(mouse1click)
+                    end
+                end)
+                hotbar.lastDispatch = name .. " fallback mouse"
+                return true
+            end
+            if mouseButton == 0 and mouse1click then
+                pcall(mouse1click)
+                hotbar.lastDispatch = name .. " mouse1click"
+                return true
+            end
+            return false
+        end
+
+        function hotbar.holdAction(name, mouseButton, down)
+            local control = hotbar.getControl(name)
+            local shown = control ~= nil and hotbar.isShown(control)
+            if shown and hotbar.hasHandlers(control) then
+                hotbar.fireControl(control, down)
+                hotbar.lastDispatch = name .. " button signals (hold)"
+                return true
+            end
+            if shown and UserInputService.TouchEnabled and hotbar.vim then
+                if down then
+                    hotbar.holdTouchId = 7500
+                    if hotbar.sendTouch(control, true, hotbar.holdTouchId) then
+                        hotbar.holdTouchHeld = true
+                        hotbar.lastDispatch = name .. " touch hold"
+                        return true
+                    end
+                elseif hotbar.holdTouchHeld then
+                    hotbar.holdTouchHeld = false
+                    hotbar.lastDispatch = name .. " touch release"
+                    return hotbar.sendTouch(control, false, hotbar.holdTouchId)
+                end
+            end
+            local point = shown and hotbar.center(control) or hotbar.viewportCenter()
+            if hotbar.vim then
+                if pcall(hotbar.vim.SendMouseButtonEvent, hotbar.vim, point.X, point.Y,
+                    mouseButton, down, game, 0) then
+                    hotbar.lastDispatch = name .. (down and " virtual hold" or " virtual release")
+                    return true
+                end
+            end
+            if mouseButton == 1 then
+                if down and mouse2press then
+                    pcall(mouse2press)
+                    return true
+                elseif not down and mouse2release then
+                    pcall(mouse2release)
+                    return true
+                end
+            elseif mouseButton == 0 then
+                if down and mouse1press then
+                    pcall(mouse1press)
+                    return true
+                elseif not down and mouse1release then
+                    pcall(mouse1release)
+                    return true
+                end
+            end
+            return false
+        end
+
+        function hotbar.startConsumeHold(seconds)
+            hotbar.useSeq = hotbar.useSeq + 1
+            local seq = hotbar.useSeq
+            if not hotbar.useHeld then
+                hotbar.useHeld = hotbar.holdAction("Use", 1, true)
+            end
+            hotbar.consumingUntil = os.clock() + seconds
+            task.delay(seconds, function()
+                if hotbar.useSeq == seq then
+                    if hotbar.useHeld then
+                        hotbar.useHeld = false
+                        hotbar.holdAction("Use", 1, false)
+                    end
+                    hotbar.consumingUntil = 0
+                end
+            end)
+            return true
+        end
+
+        function hotbar.releaseUse()
+            hotbar.useSeq = hotbar.useSeq + 1
+            hotbar.consumingUntil = 0
+            if hotbar.useHeld then
+                hotbar.useHeld = false
+                hotbar.holdAction("Use", 1, false)
+            end
+        end
+
+        function hotbar.consuming()
+            return os.clock() < (hotbar.consumingUntil or 0)
+        end
+
+        function hotbar.describeGui()
+            local parts = {}
+            local playerGui = player:FindFirstChildOfClass("PlayerGui")
+                or player:FindFirstChild("PlayerGui")
+            if not playerGui then
+                return "PlayerGui missing"
+            end
+            local ok, children = pcall(function()
+                return playerGui:GetChildren()
+            end)
+            if not ok or not children then
+                return "PlayerGui unreadable"
+            end
+            for _, child in ipairs(children) do
+                if #parts >= 12 then
+                    break
+                end
+                local isGui = false
+                pcall(function()
+                    isGui = child:IsA("ScreenGui")
+                end)
+                if isGui then
+                    local count = 0
+                    pcall(function()
+                        count = #child:GetDescendants()
+                    end)
+                    table.insert(parts, string.format("%s(Enabled=%s,Desc=%d)",
+                        tostring(child.Name), tostring(child.Enabled), count))
+                else
+                    table.insert(parts, tostring(child.Name) .. "(" .. tostring(child.ClassName) .. ")")
+                end
+            end
+            return #parts > 0 and table.concat(parts, ", ") or "empty"
+        end
+
+        function hotbar.describeContainer(container)
+            if not container then
+                return "missing"
+            end
+            local parts = {}
+            local ok, children = pcall(function()
+                return container:GetChildren()
+            end)
+            if not ok or not children then
+                return "unreadable"
+            end
+            for _, child in ipairs(children) do
+                if #parts >= 16 then
+                    table.insert(parts, "...")
+                    break
+                end
+                table.insert(parts, tostring(child.Name) .. "(" .. tostring(child.ClassName) .. ")")
+            end
+            return #parts > 0 and table.concat(parts, ", ") or "empty"
+        end
+
+        local function getRobloxTools()
             local tools = {}
             local backpack = player:FindFirstChild("Backpack")
             local containers = { getCharacter(), backpack }
@@ -660,6 +1579,70 @@ do
                 end
             end
             return tools
+        end
+
+        local function getEquippedTool()
+            if hotbar.isActive() then
+                local slot = hotbar.currentSlot
+                if slot then
+                    return hotbar.itemFor(slot)
+                end
+                return nil
+            end
+            local character = getCharacter()
+            if not character then
+                return nil
+            end
+            return character:FindFirstChildOfClass("Tool")
+        end
+
+        local function getTools()
+            if hotbar.isActive() then
+                return hotbar.getItems()
+            end
+            return getRobloxTools()
+        end
+
+        local function equipItem(item, force)
+            if not item then
+                return false
+            end
+            if item.__hotbar then
+                return hotbar.select(item.Slot, force)
+            end
+            local humanoid = getHumanoid()
+            if not humanoid then
+                return false
+            end
+            local ok = pcall(function()
+                humanoid:EquipTool(item)
+            end)
+            return ok
+        end
+
+        local function activateTool(item)
+            if not item then
+                return false
+            end
+            if item.__hotbar then
+                return hotbar.tapAction("Attack", 0)
+            end
+            return (pcall(function()
+                item:Activate()
+            end))
+        end
+
+        local function activateConsumable(item)
+            if not item then
+                return false
+            end
+            if item.__hotbar then
+                hotbar.select(item.Slot)
+                return hotbar.startConsumeHold(1.5)
+            end
+            return (pcall(function()
+                item:Activate()
+            end))
         end
 
         local function matchesKeywords(name, keywords)
@@ -707,9 +1690,13 @@ do
             return tool ~= nil and matchesKeywords(tool.Name, BLOCK_KEYWORDS)
         end
 
-        -- Anything that is not food, a potion, a shield or a known weapon is
-        -- treated as a possible weapon. This keeps Auto Fight working when the
-        -- game uses unusual weapon names that are not in the keyword lists.
+        local function isUtilityItem(tool)
+            return tool ~= nil and matchesKeywords(tool.Name, UTILITY_KEYWORDS)
+        end
+
+        -- Anything that is not food, a potion, a shield, utility or a known
+        -- weapon is treated as a possible weapon. This keeps Auto Fight
+        -- working when the game uses unusual weapon names.
         local function isFallbackWeapon(tool)
             return tool ~= nil
                 and not isMaceTool(tool)
@@ -718,6 +1705,7 @@ do
                 and not isBuffItem(tool)
                 and not isHealItem(tool)
                 and not isFoodTool(tool)
+                and not isUtilityItem(tool)
         end
 
         local function canAttackWith(tool)
@@ -998,6 +1986,9 @@ do
         end
 
         local function ensureWeaponEquipped(now, forceAll)
+            if hotbar.scanning or hotbar.consuming() then
+                return nil
+            end
             local equipped = getEquippedTool()
             local preferred = findPreferredWeapon(forceAll)
             if preferred then
@@ -1007,11 +1998,7 @@ do
                 if now - lastSwordEquipAt < 0.2 then
                     return nil
                 end
-                local humanoid = getHumanoid()
-                if humanoid then
-                    pcall(function()
-                        humanoid:EquipTool(preferred)
-                    end)
+                if equipItem(preferred) then
                     lastSwordEquipAt = now
                 end
                 return getEquippedTool()
@@ -1025,7 +2012,8 @@ do
         -- Swings a weapon. Maces optionally jump first and swing while falling
         -- so falling-smash mechanics (if the game has them) get the bonus.
         local function performAttack(tool, targetRoot, now)
-            if not canAttackWith(tool) or not targetRoot then
+            if hotbar.scanning or hotbar.consuming()
+                or not canAttackWith(tool) or not targetRoot then
                 return false
             end
             if state.faceTarget then
@@ -1064,21 +2052,19 @@ do
                 end
             end
             maceJumpAt = 0
-            pcall(function()
-                tool:Activate()
-            end)
+            activateTool(tool)
             return true
         end
 
         local function useConsumable(tool, humanoid, now)
-            if not tool or not humanoid then
+            if not tool or not humanoid or hotbar.scanning or hotbar.consuming() then
                 return false
             end
-            pcall(function()
-                humanoid:EquipTool(tool)
-            end)
+            if not equipItem(tool) then
+                return false
+            end
             pendingEatTool = tool
-            pendingEatAt = now + 0.12
+            pendingEatAt = now + (tool.__hotbar and 0.2 or 0.12)
             itemCooldownUntil[tool.Name] = now + math.max(1, state.itemCooldown)
             return true
         end
@@ -1086,7 +2072,8 @@ do
         -- Auto Use Items: heal/defense items when health is low, buff items when
         -- an enemy is nearby. Activation happens in the shared pending block.
         local function tryUseItems(humanoid, now, enemyNear)
-            if not state.autoItems or pendingEatTool or isBlocking or not humanoid then
+            if not state.autoItems or pendingEatTool or isBlocking or not humanoid
+                or hotbar.scanning or hotbar.consuming() then
                 return false
             end
             if humanoid.MaxHealth > 0 then
@@ -1112,11 +2099,17 @@ do
                 return
             end
             rightClickHeld = true
-            pcall(function()
-                if mouse2press then
-                    mouse2press()
-                end
-            end)
+            if hotbar.isActive() then
+                rightClickHotbar = true
+                hotbar.holdAction("Use", 1, true)
+            else
+                rightClickHotbar = false
+                pcall(function()
+                    if mouse2press then
+                        mouse2press()
+                    end
+                end)
+            end
         end
 
         local function releaseRightClick()
@@ -1124,16 +2117,22 @@ do
                 return
             end
             rightClickHeld = false
-            pcall(function()
-                if mouse2release then
-                    mouse2release()
-                end
-            end)
+            if rightClickHotbar then
+                rightClickHotbar = false
+                hotbar.holdAction("Use", 1, false)
+            else
+                pcall(function()
+                    if mouse2release then
+                        mouse2release()
+                    end
+                end)
+            end
         end
 
         local function stopBlocking()
             isBlocking = false
             blockPressAt = 0
+            hotbar.holdTouchHeld = false
             releaseRightClick()
         end
 
@@ -1445,6 +2444,13 @@ do
         end
 
         local function updateAutoFight(humanoid, root, now)
+            if hotbar.scanning or hotbar.consuming() then
+                if now - lastMoveAt >= 0.2 then
+                    humanoid:Move(Vector3.zero, false)
+                    lastMoveAt = now
+                end
+                return
+            end
             local target = nearestTarget
             local valid = targetIsValid(target)
             local targetDistance = math.huge
@@ -1469,12 +2475,11 @@ do
                 local food = findBestFood()
                 if food then
                     stopBlocking()
-                    pcall(function()
-                        humanoid:EquipTool(food)
-                    end)
-                    pendingEatTool = food
-                    pendingEatAt = now + 0.12
-                    lastEatAt = now
+                    if equipItem(food) then
+                        pendingEatTool = food
+                        pendingEatAt = now + (food.__hotbar and 0.2 or 0.12)
+                        lastEatAt = now
+                    end
                 end
             end
 
@@ -1508,9 +2513,12 @@ do
                 return
             end
 
-            -- Block between swings while the target is facing us.
+            -- Block between swings while the target is facing us. With the
+            -- custom hotbar, only block when a shield-like item really exists.
             local threatFound = false
-            if state.fightBlock and valid and targetDistance <= state.blockRange then
+            local hotbarBlock = hotbar.isActive()
+            if state.fightBlock and valid and targetDistance <= state.blockRange
+                and (not hotbarBlock or findBestBlockTool() ~= nil) then
                 if not state.blockOnlyThreat then
                     threatFound = true
                 else
@@ -1530,21 +2538,27 @@ do
                     blockPressAt = now + 0.05 + math.random() * 0.05
                     local blockTool = findBestBlockTool()
                     if blockTool then
-                        pcall(function()
-                            humanoid:EquipTool(blockTool)
-                        end)
+                        equipItem(blockTool)
                     end
                 end
                 if blockPressAt > 0 and now >= blockPressAt then
                     blockPressAt = 0
-                    local equipped = getEquippedTool()
-                    if equipped then
-                        pcall(function()
-                            equipped:Activate()
-                        end)
-                    end
-                    if state.blockHoldRightClick then
-                        pressRightClick()
+                    if hotbar.isActive() then
+                        if state.blockHoldRightClick then
+                            pressRightClick()
+                        else
+                            hotbar.tapAction("Use", 1)
+                        end
+                    else
+                        local equipped = getEquippedTool()
+                        if equipped then
+                            pcall(function()
+                                equipped:Activate()
+                            end)
+                        end
+                        if state.blockHoldRightClick then
+                            pressRightClick()
+                        end
                     end
                 end
                 if now - lastMoveAt >= 0.2 then
@@ -1674,10 +2688,22 @@ do
             end
             add("Root part: " .. (root and "OK" or "MISSING"))
 
+            local robloxTools = getRobloxTools()
+            local robloxToolCount = #robloxTools
+            local hotbarSlots = hotbar.getSlots()
+            local usingHotbar = hotbarSlots ~= nil and robloxToolCount == 0
             local tools = getTools()
             local matchedWeapon = 0
             if #tools == 0 then
-                add("Tools: NONE (no Tool objects in Backpack or Character)")
+                if hotbarSlots then
+                    local scanNote = hotbar.scanning and " (scanning now)"
+                        or (not hotbar.scanned and " (scan not run yet)" or "")
+                    add("Tools: NONE in Backpack/Character. Custom hotbar UI found ("
+                        .. tostring(#hotbarSlots) .. " slots), names read: "
+                        .. tostring(hotbar.namedCount()) .. "/9" .. scanNote)
+                else
+                    add("Tools: NONE (no Roblox Tool objects and no 9-slot custom hotbar UI found)")
+                end
             else
                 local parts = {}
                 for _, tool in ipairs(tools) do
@@ -1687,7 +2713,39 @@ do
                     end
                     table.insert(parts, string.format("%s [%s]", toolLabel(tool), kind))
                 end
-                add("Tools (" .. tostring(#tools) .. "): " .. table.concat(parts, ", "))
+                add((usingHotbar and "Hotbar items (" or "Tools (")
+                    .. tostring(#tools) .. "): " .. table.concat(parts, ", "))
+            end
+            if hotbarSlots then
+                local slotNames = {}
+                for index = 1, 9 do
+                    local name = hotbar.names[index] or ""
+                    slotNames[index] = tostring(index) .. "=" .. (name == "" and "-" or name)
+                end
+                local slot1 = hotbarSlots[1]
+                add("Custom hotbar: FOUND (" .. tostring(#hotbarSlots) .. " slots)  scanning="
+                    .. tostring(hotbar.scanning) .. "  scanned=" .. tostring(hotbar.scanned)
+                    .. "  heldSlot=" .. tostring(hotbar.currentSlot or "none")
+                    .. "  label=" .. tostring(hotbar.itemLabel and hotbar.getText(hotbar.itemLabel) or "none"))
+                add("Hotbar names: " .. table.concat(slotNames, " | "))
+                add("Hotbar slot 1: Name=" .. tostring(slot1.Name)
+                    .. "  Class=" .. tostring(slot1.ClassName))
+            else
+                add("Custom hotbar: NOT FOUND (no visible row of 9 equal square slots in PlayerGui)")
+            end
+            local attackControl = hotbar.getControl("Attack")
+            local useControl = hotbar.getControl("Use")
+            add("Inputs: VIM=" .. tostring(hotbar.vim ~= nil)
+                .. " keypress=" .. tostring(keypress ~= nil)
+                .. " firesignal=" .. tostring(firesignal ~= nil)
+                .. " getconnections=" .. tostring(getconnections ~= nil)
+                .. " AttackButton=" .. tostring(attackControl ~= nil)
+                .. " UseButton=" .. tostring(useControl ~= nil)
+                .. " LastInput=" .. tostring(hotbar.lastDispatch or "none"))
+            if #tools == 0 then
+                add("PlayerGui: " .. hotbar.describeGui())
+                add("Backpack: " .. hotbar.describeContainer(player:FindFirstChild("Backpack")))
+                add("Character: " .. hotbar.describeContainer(character))
             end
             add("Equipped: " .. toolLabel(getEquippedTool()))
             add("Best mace: " .. toolLabel(findBestMace())
@@ -1770,7 +2828,10 @@ do
             local summaryParts = {
                 "Loop: " .. (loopAlive and "running" or "NOT running"),
                 "Humanoid: " .. (humanoid and "ok" or "missing"),
-                "Tools: " .. tostring(#tools),
+                "Roblox Tools: " .. tostring(robloxToolCount),
+                "Hotbar: " .. (hotbarSlots
+                    and (tostring(hotbar.namedCount()) .. "/9 items")
+                    or "not found"),
                 "Weapon match: " .. (matchedWeapon > 0 and (tostring(matchedWeapon) .. " found") or "none"),
                 "Players alive: " .. tostring(alivePlayers),
             }
@@ -1779,6 +2840,34 @@ do
             end
             return table.concat(lines, "\n"), table.concat(summaryParts, " | ")
         end
+
+        -- Debug handle available even before Self-Test is pressed.
+        local function publishDebug(handle)
+            local env = nil
+            pcall(function()
+                if getgenv then
+                    env = getgenv()
+                end
+                if type(env) ~= "table" then
+                    env = _G
+                end
+            end)
+            if type(env) == "table" then
+                pcall(function()
+                    env.UnstableSMPFFA = handle
+                end)
+            end
+        end
+
+        publishDebug({
+            state = state,
+            tools = getTools,
+            humanoid = getHumanoid,
+            root = getRoot,
+            findPreferredWeapon = findPreferredWeapon,
+            hotbar = hotbar,
+            selfTest = buildSelfTest,
+        })
 
         -- Home UI
         homeTab:CreateSection("Start Here")
@@ -1812,28 +2901,40 @@ do
             Name = "Run Self-Test (Check What Works)",
             Callback = function()
                 local report, summary = buildSelfTest()
+                local scanStarted = false
+                if hotbar.getSlots() and not hotbar.scanned and not hotbar.scanning then
+                    scanStarted = hotbar.startScan(true)
+                end
                 pcall(function()
                     print(report)
                 end)
                 local copied = copyToClipboard(report)
-                pcall(function()
-                    _G.UnstableSMPFFA = {
-                        report = report,
-                        state = state,
-                        tools = getTools,
-                        humanoid = getHumanoid,
-                        root = getRoot,
-                        findPreferredWeapon = findPreferredWeapon,
-                    }
-                end)
+                publishDebug({
+                    report = report,
+                    state = state,
+                    tools = getTools,
+                    humanoid = getHumanoid,
+                    root = getRoot,
+                    findPreferredWeapon = findPreferredWeapon,
+                    hotbar = hotbar,
+                    selfTest = buildSelfTest,
+                })
                 notify("Self-Test", summary
-                    .. (copied and " | Full report copied to clipboard." or " | Full report printed to console."), 8)
+                    .. (copied and " | Full report copied to clipboard." or " | Full report printed to console.")
+                    .. (scanStarted and " | Hotbar scan started; run Self-Test again in 3s." or ""), 10)
+            end,
+        })
+
+        homeTab:CreateButton({
+            Name = "Rescan Hotbar (Fix 0 Tools)",
+            Callback = function()
+                hotbar.startScan(false)
             end,
         })
 
         homeTab:CreateParagraph({
             Title = "If nothing happens in game",
-            Content = "Press Run Self-Test. It reports whether the automation loop is running, your character is found, how many players are nearby, and the exact names of every tool in your Backpack and what each one matched as (sword, mace, food, heal, buff, block or weapon). If Tools shows NONE, the game is not using Roblox Tools for weapons or you have no items yet. The full report is copied to your clipboard and printed to the console.",
+            Content = "Press Run Self-Test. It reports the automation loop, your character, nearby players, and whether the script found Roblox Tools OR the game's 9-slot custom hotbar. Unstable SMP FFA uses a custom hotbar, not Roblox Tools, so the script now scans the hotbar, reads each item name, switches slots and presses the on-screen Attack/Use controls automatically. If it still shows 0 items, join FFA so your kit loads, press Rescan Hotbar, then run Self-Test again and copy the full report.",
         })
 
         homeTab:CreateSection("Performance")
@@ -2678,6 +3779,9 @@ do
                     moveModeDropdown:Set("Patrol")
                 end)
             end
+            if hotbar.getSlots() then
+                hotbar.startScan(false)
+            end
             notify("Started", "FFA setup ON: Auto Fight, sword, mace, items (gapples/potions), eat, collect, patrol, anti-AFK and respawn. Every other player is a target. Tap Stop Everything to stop.", 5)
         end
 
@@ -2705,6 +3809,10 @@ do
             state.noclip = false
             state.antiAfk = false
             state.autoRespawn = false
+            pendingEatTool = nil
+            hotbar.cancelScan()
+            hotbar.releaseUse()
+            stopBlocking()
             stopMovement()
             restoreNoclip()
             if state.fullbright then
@@ -2778,6 +3886,18 @@ do
             currentPatrolTarget = nil
             patrolOrigin = nil
             stopBlocking()
+            hotbar.cancelScan()
+            hotbar.releaseUse()
+            hotbar.names = {}
+            hotbar.items = {}
+            hotbar.icons = {}
+            hotbar.scanned = false
+            hotbar.scannedAt = -math.huge
+            hotbar.currentSlot = nil
+            hotbar.slots = nil
+            hotbar.slotsRetryAt = 0
+            hotbar.itemLabel = nil
+            hotbar.lastKickAt = -math.huge
             restoreNoclip()
             task.defer(function()
                 if character == player.Character then
@@ -2809,6 +3929,31 @@ do
                 local humanoid = getHumanoid()
                 local root = getRoot()
                 local normalDelay = state.performanceMode and 0.1 or 0.05
+
+                -- Find and read the custom hotbar automatically when any
+                -- automation that needs items is switched on.
+                local wantsHotbar = state.autoFight or state.autoAttack
+                    or state.autoBlock or state.autoSword or state.autoMace
+                    or state.autoItems or state.autoEat
+                    or (state.autoMove and state.moveMode == "Follow Target")
+                if wantsHotbar and not hotbar.scanning then
+                    local slots = hotbar.getSlots()
+                    if slots then
+                        if not hotbar.scanned and now - hotbar.lastKickAt >= 1 then
+                            hotbar.lastKickAt = now
+                            hotbar.startScan(true)
+                        elseif hotbar.scanned and now - hotbar.lastKickAt >= 2.5 then
+                            local emptyRetry = hotbar.namedCount() == 0
+                                and now - (hotbar.scannedAt or 0) >= 4
+                            local kitChanged = now - (hotbar.scannedAt or 0) >= 5
+                                and hotbar.hasKitChanged()
+                            if emptyRetry or kitChanged then
+                                hotbar.lastKickAt = now
+                                hotbar.startScan(true)
+                            end
+                        end
+                    end
+                end
 
                 local trackingNeeded = state.autoFight
                     or state.autoAttack
@@ -2851,20 +3996,18 @@ do
                     tryAutoRespawn(now)
                 end
 
-                if humanoid and root and humanoid.Health > 0 and not onBreak then
+                if humanoid and root and humanoid.Health > 0 and not onBreak
+                    and not hotbar.scanning then
                     -- Pending eat activation (after the food tool has equipped)
                     if pendingEatTool and now >= pendingEatAt and not isBlocking then
                         local food = pendingEatTool
                         pendingEatTool = nil
-                        if food and food.Parent then
-                            pcall(function()
-                                food:Activate()
-                            end)
-                        end
+                        activateConsumable(food)
                     end
 
                     -- Auto Use Items (heal / gapple / buff potions)
-                    if state.autoItems and not pendingEatTool and not isBlocking then
+                    if state.autoItems and not pendingEatTool and not isBlocking
+                        and not hotbar.consuming() then
                         local enemyNear = false
                         if targetIsValid(nearestTarget) then
                             local okDist, dist = pcall(function()
@@ -2880,7 +4023,10 @@ do
                     else
                     -- Auto Block
                     local threatFound = false
-                    if state.autoBlock and targetIsValid(nearestTarget) then
+                    local hotbarBlock = hotbar.isActive()
+                    if state.autoBlock and targetIsValid(nearestTarget)
+                        and not hotbar.consuming()
+                        and (not hotbarBlock or findBestBlockTool() ~= nil) then
                         local ok, distance = pcall(function()
                             return (nearestTarget.root.Position - root.Position).Magnitude
                         end)
@@ -2904,9 +4050,7 @@ do
                             blockPressAt = now + 0.06 + math.random() * 0.06
                             local blockTool = findBestBlockTool()
                             if blockTool then
-                                pcall(function()
-                                    humanoid:EquipTool(blockTool)
-                                end)
+                                equipItem(blockTool)
                             end
                         end
                         if now - lastMoveAt >= 0.2 then
@@ -2915,14 +4059,22 @@ do
                         end
                         if blockPressAt > 0 and now >= blockPressAt then
                             blockPressAt = 0
-                            local equipped = getEquippedTool()
-                            if equipped then
-                                pcall(function()
-                                    equipped:Activate()
-                                end)
-                            end
-                            if state.blockHoldRightClick then
-                                pressRightClick()
+                            if hotbar.isActive() then
+                                if state.blockHoldRightClick then
+                                    pressRightClick()
+                                else
+                                    hotbar.tapAction("Use", 1)
+                                end
+                            else
+                                local equipped = getEquippedTool()
+                                if equipped then
+                                    pcall(function()
+                                        equipped:Activate()
+                                    end)
+                                end
+                                if state.blockHoldRightClick then
+                                    pressRightClick()
+                                end
                             end
                         end
                     elseif isBlocking then
@@ -2930,14 +4082,14 @@ do
                     end
 
                     -- Auto Sword / Auto Mace
-                    if (state.autoSword or state.autoMace) and not pendingEatTool and not isBlocking then
+                    if (state.autoSword or state.autoMace) and not pendingEatTool
+                        and not isBlocking and not hotbar.consuming() then
                         local equipped = getEquippedTool()
                         local preferred = findPreferredWeapon(false)
                         if preferred and equipped ~= preferred and now - lastSwordEquipAt >= 0.3 then
-                            pcall(function()
-                                humanoid:EquipTool(preferred)
-                            end)
-                            lastSwordEquipAt = now
+                            if equipItem(preferred) then
+                                lastSwordEquipAt = now
+                            end
                         end
                     end
 
@@ -2945,33 +4097,27 @@ do
                     if pendingEatTool and now >= pendingEatAt and not isBlocking then
                         local food = pendingEatTool
                         pendingEatTool = nil
-                        if food and food.Parent then
-                            pcall(function()
-                                food:Activate()
-                            end)
-                        end
+                        activateConsumable(food)
                     end
 
                     -- Auto Eat
-                    if state.autoEat and humanoid.MaxHealth > 0 and not isBlocking then
+                    if state.autoEat and humanoid.MaxHealth > 0 and not isBlocking
+                        and not hotbar.consuming() then
                         local healthPercent = (humanoid.Health / humanoid.MaxHealth) * 100
                         if healthPercent <= state.eatHealthPercent
                             and not pendingEatTool
                             and now - lastEatAt >= jittered(1, 25) then
                             local food = findBestFood()
-                            if food then
-                                pcall(function()
-                                    humanoid:EquipTool(food)
-                                end)
+                            if food and equipItem(food) then
                                 pendingEatTool = food
-                                pendingEatAt = now + 0.12
+                                pendingEatAt = now + (food.__hotbar and 0.2 or 0.12)
                                 lastEatAt = now
                             end
                         end
                     end
 
                     -- Auto Move
-                    if state.autoMove and not isBlocking then
+                    if state.autoMove and not isBlocking and not hotbar.consuming() then
                         local target = nearestTarget
                         local valid = targetIsValid(target)
                         local targetDistance = math.huge
@@ -3030,6 +4176,7 @@ do
 
                     -- Auto Attack
                     if state.autoAttack and not pendingEatTool and not isBlocking
+                        and not hotbar.consuming()
                         and targetIsValid(nearestTarget) then
                         local ok, distance = pcall(function()
                             return (nearestTarget.root.Position - root.Position).Magnitude
